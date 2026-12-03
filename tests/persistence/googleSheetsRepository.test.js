@@ -1,122 +1,107 @@
 /**
  * Tests for src/persistence/googleSheetsRepository.js
- * Focuses on parse_csv_annotations and the fetch-based functions.
  */
 
 import {
-  parse_csv_annotations,
-  save_annotation,
-  delete_annotation,
-  load_all_annotations,
+  parse_manifest_annotations,
+  save_annotations,
+  load_annotations_for_manifest,
 } from '../../src/persistence/googleSheetsRepository.js';
 
-// ─── parse_csv_annotations ────────────────────────────────────────────────────
+const MANIFEST_URL = 'https://example.org/manifest.json';
 
-describe('parse_csv_annotations', () => {
-  const HEADERS = 'id,annotation_id,annotation\n';
+// ─── Fixtures ─────────────────────────────────────────────────────────────────
 
-  function make_row(manifest_url, annotation_id, json, deleted = '') {
-    const escaped = json.replace(/"/g, '""');
-    return `${manifest_url},${annotation_id},"${escaped}"${deleted ? ',' + deleted : ''}`;
-  }
-
-  const RECORD = {
-    id: 'https://example.org/annotations/001',
-    manifest_url: 'https://example.org/manifest.json',
+function make_record(id_suffix = '001') {
+  return {
+    id: `https://example.org/annotations/${id_suffix}`,
+    manifest_url: MANIFEST_URL,
     canvas_id: 'https://example.org/canvas/1',
     type: 'polygon',
+    created: '2026-01-15T18:30:00Z',
+    modified: '2026-01-15T18:45:00Z',
   };
+}
+
+function make_csv(manifest_url, records) {
+  const json = JSON.stringify(records).replace(/"/g, '""');
+  return `id,date_time,annotation\n${manifest_url},2026-01-15T18:45:00Z,"${json}"`;
+}
+
+// ─── parse_manifest_annotations ───────────────────────────────────────────────
+
+describe('parse_manifest_annotations', () => {
+  test('returns records for the matching manifest URL', () => {
+    const records = [make_record('001'), make_record('002')];
+    const csv = make_csv(MANIFEST_URL, records);
+    const result = parse_manifest_annotations(csv, MANIFEST_URL);
+    expect(result).toHaveLength(2);
+    expect(result[0].id).toBe('https://example.org/annotations/001');
+  });
+
+  test('returns empty array when manifest URL does not match any row', () => {
+    const csv = make_csv(MANIFEST_URL, [make_record()]);
+    expect(parse_manifest_annotations(csv, 'https://other.org/manifest.json')).toEqual([]);
+  });
 
   test('returns empty array for header-only CSV', () => {
-    expect(parse_csv_annotations(HEADERS.trim())).toEqual([]);
+    expect(parse_manifest_annotations('id,date_time,annotation', MANIFEST_URL)).toEqual([]);
   });
 
-  test('parses a valid row into a record', () => {
-    const csv = HEADERS + make_row(RECORD.manifest_url, RECORD.id, JSON.stringify(RECORD));
-    const result = parse_csv_annotations(csv);
-    expect(result).toHaveLength(1);
-    expect(result[0].id).toBe(RECORD.id);
-    expect(result[0].canvas_id).toBe(RECORD.canvas_id);
+  test('returns empty array when annotation column is empty', () => {
+    const csv = `id,date_time,annotation\n${MANIFEST_URL},2026-01-15T18:45:00Z,`;
+    expect(parse_manifest_annotations(csv, MANIFEST_URL)).toEqual([]);
   });
 
-  test('skips rows where deleted is true', () => {
-    const headers_with_deleted = 'id,annotation_id,annotation,deleted\n';
-    const r1 = { id: 'live' };
-    const r2 = { id: 'dead' };
-    const csv =
-      headers_with_deleted +
-      make_row('https://example.org/m', r1.id, JSON.stringify(r1), '') +
-      '\n' +
-      make_row('https://example.org/m', r2.id, JSON.stringify(r2), 'true');
-    const result = parse_csv_annotations(csv);
-    expect(result).toHaveLength(1);
-    expect(result[0].id).toBe('live');
-  });
-
-  test('skips rows with empty annotation column', () => {
-    const csv = HEADERS + 'https://example.org/m,https://example.org/annotations/empty,,';
-    expect(parse_csv_annotations(csv)).toHaveLength(0);
-  });
-
-  test('skips rows with malformed JSON and logs a warning', () => {
+  test('returns empty array when annotation column is not a JSON array', () => {
     const spy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const csv = HEADERS + 'https://example.org/m,https://example.org/annotations/bad,"not-json"';
-    const result = parse_csv_annotations(csv);
-    expect(result).toHaveLength(0);
-    expect(spy).toHaveBeenCalled();
-    spy.mockRestore();
-  });
-
-  test('returns empty array when id or annotation columns are missing', () => {
-    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const csv = 'col_a,col_b\nval1,val2';
-    expect(parse_csv_annotations(csv)).toHaveLength(0);
+    const csv = `id,date_time,annotation\n${MANIFEST_URL},2026-01-15T18:45:00Z,plain text`;
+    expect(parse_manifest_annotations(csv, MANIFEST_URL)).toEqual([]);
     spy.mockRestore();
   });
 
   test('handles annotation JSON containing commas', () => {
     const record = { id: 'https://example.org/annotations/001', tags: 'a,b,c' };
-    const csv = HEADERS + make_row('https://example.org/m', record.id, JSON.stringify(record));
-    const result = parse_csv_annotations(csv);
+    const csv = make_csv(MANIFEST_URL, [record]);
+    const result = parse_manifest_annotations(csv, MANIFEST_URL);
     expect(result[0].tags).toBe('a,b,c');
   });
 
-  test('skips rows where annotation value is plain text (not JSON)', () => {
+  test('returns empty array when id or annotation columns are missing', () => {
     const spy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const csv = HEADERS + 'https://example.org/m,ID-001,Updated annotation text 2';
-    expect(parse_csv_annotations(csv)).toHaveLength(0);
+    expect(parse_manifest_annotations('col_a,col_b\nval1,val2', MANIFEST_URL)).toEqual([]);
     spy.mockRestore();
   });
 
-  test('parses multiple rows', () => {
-    const r1 = { id: 'https://example.org/annotations/001' };
-    const r2 = { id: 'https://example.org/annotations/002' };
+  test('matches multiple rows correctly and returns the right one', () => {
+    const r1 = [make_record('001')];
+    const r2 = [make_record('002')];
+    const escaped1 = JSON.stringify(r1).replace(/"/g, '""');
+    const escaped2 = JSON.stringify(r2).replace(/"/g, '""');
     const csv =
-      HEADERS +
-      make_row('https://example.org/m', r1.id, JSON.stringify(r1)) +
-      '\n' +
-      make_row('https://example.org/m', r2.id, JSON.stringify(r2));
-    expect(parse_csv_annotations(csv)).toHaveLength(2);
+      `id,date_time,annotation\n` +
+      `https://other.org/manifest.json,2026-01-15T18:00:00Z,"${escaped1}"\n` +
+      `${MANIFEST_URL},2026-01-15T18:45:00Z,"${escaped2}"`;
+    const result = parse_manifest_annotations(csv, MANIFEST_URL);
+    expect(result).toHaveLength(1);
+    expect(result[0].id).toBe('https://example.org/annotations/002');
   });
 });
 
-// ─── save_annotation ──────────────────────────────────────────────────────────
+// ─── save_annotations ─────────────────────────────────────────────────────────
 
-describe('save_annotation', () => {
-  const RECORD = {
-    id: 'https://example.org/annotations/001',
-    canvas_id: 'https://example.org/canvas/1',
-  };
+describe('save_annotations', () => {
+  const records = [make_record('001'), make_record('002')];
 
   afterEach(() => { if (global.fetch?.mockReset) global.fetch.mockReset(); });
 
-  test('POSTs with correct content-type and body shape', async () => {
+  test('POSTs with correct content-type', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ status: 'success', action: 'created', id: RECORD.id }),
+      json: async () => ({ status: 'success', action: 'created', id: MANIFEST_URL }),
     });
 
-    await save_annotation(RECORD);
+    await save_annotations(MANIFEST_URL, records);
 
     expect(global.fetch).toHaveBeenCalledWith(
       expect.any(String),
@@ -125,24 +110,22 @@ describe('save_annotation', () => {
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       })
     );
-
-    const body = JSON.parse(global.fetch.mock.calls[0][1].body);
-    // id column holds the manifest URL (falls back to canvas_id)
-    expect(body.id).toBe(RECORD.canvas_id);
-    // annotation_id holds the annotation UUID
-    expect(body.annotation_id).toBe(RECORD.id);
-    // annotationText holds the full record JSON
-    expect(typeof body.annotationText).toBe('string');
-    expect(JSON.parse(body.annotationText).id).toBe(RECORD.id);
   });
 
-  test('returns the success result', async () => {
+  test('sends manifest URL as id and full array as annotationText', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ status: 'success', action: 'updated', id: RECORD.id }),
+      json: async () => ({ status: 'success', action: 'updated', id: MANIFEST_URL }),
     });
-    const result = await save_annotation(RECORD);
-    expect(result.action).toBe('updated');
+
+    await save_annotations(MANIFEST_URL, records);
+
+    const body = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(body.id).toBe(MANIFEST_URL);
+    expect(typeof body.date_time).toBe('string');
+    const parsed = JSON.parse(body.annotationText);
+    expect(Array.isArray(parsed)).toBe(true);
+    expect(parsed).toHaveLength(2);
   });
 
   test('throws when endpoint returns error status', async () => {
@@ -150,61 +133,32 @@ describe('save_annotation', () => {
       ok: true,
       json: async () => ({ status: 'error', message: 'Sheet not found' }),
     });
-    await expect(save_annotation(RECORD)).rejects.toThrow('Sheet not found');
+    await expect(save_annotations(MANIFEST_URL, records)).rejects.toThrow('Sheet not found');
   });
 
   test('throws when HTTP response is not ok', async () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 500 });
-    await expect(save_annotation(RECORD)).rejects.toThrow('500');
+    await expect(save_annotations(MANIFEST_URL, records)).rejects.toThrow('500');
   });
 });
 
-// ─── delete_annotation ────────────────────────────────────────────────────────
+// ─── load_annotations_for_manifest ────────────────────────────────────────────
 
-describe('delete_annotation', () => {
+describe('load_annotations_for_manifest', () => {
   afterEach(() => { if (global.fetch?.mockReset) global.fetch.mockReset(); });
 
-  test('sends action: delete and annotation_id in the body', async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ status: 'success', action: 'deleted', id: 'x' }),
-    });
+  test('fetches the CSV and returns records for the manifest', async () => {
+    const records = [make_record('001')];
+    const csv = make_csv(MANIFEST_URL, records);
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, text: async () => csv });
 
-    await delete_annotation('https://example.org/annotations/001', 'https://example.org/manifest.json');
-
-    const body = JSON.parse(global.fetch.mock.calls[0][1].body);
-    expect(body.action).toBe('delete');
-    expect(body.annotation_id).toBe('https://example.org/annotations/001');
-    expect(body.id).toBe('https://example.org/manifest.json');
-  });
-});
-
-// ─── load_all_annotations ─────────────────────────────────────────────────────
-
-describe('load_all_annotations', () => {
-  afterEach(() => { if (global.fetch?.mockReset) global.fetch.mockReset(); });
-
-  test('fetches the CSV URL and returns parsed records', async () => {
-    const record = {
-      id: 'https://example.org/annotations/001',
-      manifest_url: 'https://example.org/manifest.json',
-      canvas_id: 'https://example.org/canvas/1',
-    };
-    const escaped = JSON.stringify(record).replace(/"/g, '""');
-    const csv = `id,annotation_id,annotation\n${record.manifest_url},${record.id},"${escaped}"`;
-
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      text: async () => csv,
-    });
-
-    const result = await load_all_annotations();
+    const result = await load_annotations_for_manifest(MANIFEST_URL);
     expect(result).toHaveLength(1);
-    expect(result[0].id).toBe(record.id);
+    expect(result[0].id).toBe('https://example.org/annotations/001');
   });
 
   test('throws when CSV fetch fails', async () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 403 });
-    await expect(load_all_annotations()).rejects.toThrow('403');
+    await expect(load_annotations_for_manifest(MANIFEST_URL)).rejects.toThrow('403');
   });
 });

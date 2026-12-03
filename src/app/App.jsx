@@ -1,22 +1,16 @@
 /**
- * App.jsx — Phase 1 + 2 root component.
- *
- * State owned here:
- *   manifest / canvas loading
- *   draw_mode and is_editing
- *   annotations list + selected annotation id
- *   annotation editor open/closed
- *   URL param sync (?url=)
+ * App.jsx — IIIF Annotation Editor root component.
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import ManifestUrlForm    from '../components/ManifestUrlForm.jsx';
-import CanvasSelector     from '../components/CanvasSelector.jsx';
-import ImageViewer        from '../components/ImageViewer.jsx';
-import DrawingToolbar     from '../components/DrawingToolbar.jsx';
-import AnnotationList     from '../components/AnnotationList.jsx';
-import AnnotationEditor   from '../components/AnnotationEditor.jsx';
-import SaveStatus         from '../components/SaveStatus.jsx';
+import ManifestUrlForm      from '../components/ManifestUrlForm.jsx';
+import CanvasSelector       from '../components/CanvasSelector.jsx';
+import ImageViewer          from '../components/ImageViewer.jsx';
+import DrawingToolbar       from '../components/DrawingToolbar.jsx';
+import AnnotationList       from '../components/AnnotationList.jsx';
+import AnnotationEditor     from '../components/AnnotationEditor.jsx';
+import SaveStatus           from '../components/SaveStatus.jsx';
+import LoadConfirmDialog    from '../components/LoadConfirmDialog.jsx';
 import { parse_manifest, parse_info_json, looks_like_info_json_url } from '../iiif/parseManifest.js';
 import { resolve_default_canvas }              from '../iiif/resolveCanvas.js';
 import { resolve_image_service_from_manifest } from '../iiif/resolveImageService.js';
@@ -39,26 +33,60 @@ function set_url_param(url) {
 
 export default function App() {
   // Manifest / canvas
-  const [is_loading,        set_is_loading]        = useState(false);
-  const [load_error,        set_load_error]         = useState(null);
-  const [manifest_meta,     set_manifest_meta]      = useState(null);
-  const [all_canvases,      set_all_canvases]       = useState([]);
-  const [selected_canvas,   set_selected_canvas]    = useState(null);
-  const [current_info_json, set_current_info_json]  = useState(null);
+  const [is_loading,        set_is_loading]       = useState(false);
+  const [load_error,        set_load_error]        = useState(null);
+  const [manifest_meta,     set_manifest_meta]     = useState(null);
+  const [all_canvases,      set_all_canvases]      = useState([]);
+  const [selected_canvas,   set_selected_canvas]   = useState(null);
+  const [current_info_json, set_current_info_json] = useState(null);
 
   // Drawing
-  const [draw_mode,   set_draw_mode]   = useState(null);
-  const [is_editing,  set_is_editing]  = useState(false);
+  const [draw_mode,  set_draw_mode]  = useState(null);
+  const [is_editing, set_is_editing] = useState(false);
 
   // Annotations
   const [annotations,            set_annotations]             = useState([]);
   const [selected_annotation_id, set_selected_annotation_id] = useState(null);
   const [editor_open,            set_editor_open]             = useState(false);
 
+  // Persistence settings
+  const [autosave,     set_autosave]     = useState(true);   // autosave on by default
+  const [offline_mode, set_offline_mode] = useState(false);  // online by default
+  const [has_unsaved,  set_has_unsaved]  = useState(false);  // tracks pending manual sync
+
+  // Load confirmation dialog state
+  // pending_load holds { records, mgr } while waiting for user confirmation
+  const [pending_load, set_pending_load] = useState(null);
+
   const drawing_manager_ref = useRef(null);
 
-  const { save_status, enqueue_save, enqueue_delete, load_for_canvas, retry_pending } =
-    usePersistence();
+  const { save_status, save_all, load_for_manifest, retry_pending } = usePersistence();
+
+  // ── Derived manifest URL ────────────────────────────────────────────────────
+
+  const manifest_url = manifest_meta?.manifest_id ?? selected_canvas?.id ?? '';
+
+  // ── Save helper ─────────────────────────────────────────────────────────────
+
+  // persist() is called by every mutation handler with the new full array.
+  // When autosave is off it only marks has_unsaved; the user triggers the
+  // actual write via "Sync now".
+  function persist(updated_annotations) {
+    if (!manifest_url) return;
+    if (autosave || offline_mode) {
+      save_all(manifest_url, updated_annotations, offline_mode);
+      set_has_unsaved(false);
+    } else {
+      set_has_unsaved(true);
+    }
+  }
+
+  // Manual sync triggered by "Sync now" button
+  function handle_sync_now() {
+    if (!manifest_url) return;
+    save_all(manifest_url, annotations, offline_mode);
+    set_has_unsaved(false);
+  }
 
   // ── Load URL ───────────────────────────────────────────────────────────────
 
@@ -70,6 +98,8 @@ export default function App() {
     set_annotations([]);
     set_selected_annotation_id(null);
     set_editor_open(false);
+    set_pending_load(null);
+    set_has_unsaved(false);
 
     try {
       if (looks_like_info_json_url(url)) {
@@ -94,32 +124,46 @@ export default function App() {
     } finally {
       set_is_loading(false);
     }
-  }, [load_for_canvas]);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const param_url = get_url_param();
     if (param_url) load_url(param_url);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Load saved annotations when canvas is ready ───────────────────────────
-  // This is called by ImageViewer's on_ready once the DrawingManager exists,
-  // guaranteeing load_annotations() has a live manager to render into.
+  // ── DrawingManager ready — fetch saved records and ask user ───────────────
+  //
+  // We do NOT render annotations automatically. If saved records exist we
+  // show LoadConfirmDialog and let the user decide.
 
   const handle_manager_ready = useCallback((mgr) => {
     drawing_manager_ref.current = mgr;
+    if (!manifest_url) return;
 
-    if (!selected_canvas) return;
-    const manifest_url = manifest_meta?.manifest_id ?? selected_canvas.id;
-
-    load_for_canvas(manifest_url).then((records) => {
+    load_for_manifest(manifest_url, offline_mode).then((records) => {
       if (!records.length) return;
       if (drawing_manager_ref.current !== mgr) return;
-      set_annotations(records);
-      mgr.load_annotations(records);
+      // Park the records + manager reference; show the confirmation dialog
+      set_pending_load({ records, mgr });
     }).catch((err) => {
       console.warn('[App] Failed to load saved annotations:', err.message);
     });
-  }, [selected_canvas?.id, manifest_meta?.manifest_id, load_for_canvas]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [manifest_url, offline_mode, load_for_manifest]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Load confirm dialog handlers ──────────────────────────────────────────
+
+  function handle_confirm_load() {
+    if (!pending_load) return;
+    const { records, mgr } = pending_load;
+    set_annotations(records);
+    mgr.load_annotations(records);
+    set_pending_load(null);
+  }
+
+  function handle_confirm_discard() {
+    // Keep remote data intact; just don't render it in this session
+    set_pending_load(null);
+  }
 
   // ── Canvas switching ───────────────────────────────────────────────────────
 
@@ -130,6 +174,8 @@ export default function App() {
     set_draw_mode(null);
     set_is_editing(false);
     set_editor_open(false);
+    set_pending_load(null);
+    set_has_unsaved(false);
     try {
       const info_url = resolve_image_service_from_manifest(canvas_info, 3);
       set_selected_canvas(canvas_info);
@@ -139,11 +185,12 @@ export default function App() {
     }
   }
 
-  // ── Drawing toolbar handlers ───────────────────────────────────────────────
+  // ── Drawing toolbar ────────────────────────────────────────────────────────
 
-  function handle_draw(type) {
-    set_draw_mode((prev) => (prev === type ? null : type));
-  }
+  function handle_draw(type)    { set_draw_mode((prev) => (prev === type ? null : type)); }
+  function handle_finish_edit() { drawing_manager_ref.current?.finish_edit(); }
+  function handle_cancel_edit() { drawing_manager_ref.current?.cancel_edit(); }
+  function handle_delete()      { drawing_manager_ref.current?.delete_selected(); }
 
   function handle_start_edit() {
     set_draw_mode(null);
@@ -152,39 +199,35 @@ export default function App() {
     drawing_manager_ref.current?.start_edit();
   }
 
-  function handle_finish_edit() {
-    drawing_manager_ref.current?.finish_edit();
-  }
-
-  function handle_cancel_edit() {
-    drawing_manager_ref.current?.cancel_edit();
-  }
-
-  function handle_delete() {
-    drawing_manager_ref.current?.delete_selected();
-  }
-
   // ── Annotation callbacks from DrawingManager ───────────────────────────────
 
   function handle_annotation_created(record) {
     set_draw_mode(null);
-    set_annotations((prev) => [...prev, record]);
+    set_annotations((prev) => {
+      const next = [...prev, record];
+      persist(next);
+      return next;
+    });
     set_selected_annotation_id(record.id);
     set_editor_open(true);
-    enqueue_save(record);
   }
 
   function handle_annotation_updated(record) {
-    set_annotations((prev) => prev.map((a) => (a.id === record.id ? record : a)));
-    enqueue_save(record);
+    set_annotations((prev) => {
+      const next = prev.map((a) => (a.id === record.id ? record : a));
+      persist(next);
+      return next;
+    });
   }
 
   function handle_annotation_deleted(annotation_id) {
-    set_annotations((prev) => prev.filter((a) => a.id !== annotation_id));
+    set_annotations((prev) => {
+      const next = prev.filter((a) => a.id !== annotation_id);
+      persist(next);
+      return next;
+    });
     set_selected_annotation_id((prev) => (prev === annotation_id ? null : prev));
     set_editor_open(false);
-    const manifest_url = manifest_meta?.manifest_id ?? selected_canvas?.id;
-    enqueue_delete(annotation_id, manifest_url);
   }
 
   function handle_annotation_selected(annotation_id) {
@@ -192,21 +235,19 @@ export default function App() {
     set_editor_open(Boolean(annotation_id));
   }
 
-  function handle_edit_mode_changed(editing) {
-    set_is_editing(editing);
-  }
+  function handle_edit_mode_changed(editing) { set_is_editing(editing); }
 
-  // ── Annotation editor handlers ─────────────────────────────────────────────
+  // ── Annotation editor ──────────────────────────────────────────────────────
 
   function handle_editor_save(fields) {
-    set_annotations((prev) =>
-      prev.map((a) => {
+    set_annotations((prev) => {
+      const next = prev.map((a) => {
         if (a.id !== selected_annotation_id) return a;
-        const updated = { ...a, ...fields, modified: new Date().toISOString() };
-        enqueue_save(updated);
-        return updated;
-      })
-    );
+        return { ...a, ...fields, modified: new Date().toISOString() };
+      });
+      persist(next);
+      return next;
+    });
   }
 
   function handle_editor_close() {
@@ -215,18 +256,12 @@ export default function App() {
     drawing_manager_ref.current?.select(null);
   }
 
-  // ── Sidebar list selection ─────────────────────────────────────────────────
-
   function handle_list_select(annotation_id) {
     set_selected_annotation_id(annotation_id);
     set_editor_open(true);
   }
 
-  // ── Derived ───────────────────────────────────────────────────────────────
-
-  const canvas_loaded = Boolean(selected_canvas && current_info_json && !is_loading);
-  const show_viewer   = Boolean(selected_canvas && current_info_json);
-  const selected_annotation = annotations.find((a) => a.id === selected_annotation_id) ?? null;
+  // ── Export ─────────────────────────────────────────────────────────────────
 
   function handle_export() {
     download_annotation_page(
@@ -237,10 +272,27 @@ export default function App() {
     );
   }
 
+  // ── Derived ───────────────────────────────────────────────────────────────
+
+  const canvas_loaded       = Boolean(selected_canvas && current_info_json && !is_loading);
+  const show_viewer         = Boolean(selected_canvas && current_info_json);
+  const selected_annotation = annotations.find((a) => a.id === selected_annotation_id) ?? null;
+
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
     <div className="app-shell">
+
+      {/* ── Load confirmation dialog ── */}
+      {pending_load && (
+        <LoadConfirmDialog
+          count={pending_load.records.length}
+          manifest_url={manifest_url}
+          on_load={handle_confirm_load}
+          on_discard={handle_confirm_discard}
+        />
+      )}
+
       {/* ── Header ── */}
       <header className="app-header">
         <h1>IIIF Annotation Editor</h1>
@@ -337,7 +389,7 @@ export default function App() {
 
         <ImageViewer
           canvas_info={selected_canvas}
-          manifest_url={manifest_meta?.manifest_id ?? selected_canvas?.id}
+          manifest_url={manifest_url}
           info_json_url={current_info_json}
           draw_mode={draw_mode}
           on_annotation_created={handle_annotation_created}
@@ -350,7 +402,7 @@ export default function App() {
         />
       </main>
 
-      {/* ── Annotation editor — third column, beside the viewer ── */}
+      {/* ── Annotation editor ── */}
       {editor_open && selected_annotation ? (
         <AnnotationEditor
           annotation={selected_annotation}
@@ -358,7 +410,6 @@ export default function App() {
           on_close={handle_editor_close}
         />
       ) : (
-        /* Keep the grid column present so viewer doesn't jump */
         <div className="annotation-editor annotation-editor--empty" aria-hidden="true" />
       )}
 
@@ -368,12 +419,22 @@ export default function App() {
           className="btn-primary"
           onClick={handle_export}
           disabled={annotations.length === 0}
-          title={annotations.length === 0 ? 'Draw annotations first' : 'Export annotations as JSON-LD'}
+          title={annotations.length === 0 ? 'Draw annotations first' : 'Export as JSON-LD'}
         >
           Export JSON-LD
         </button>
-        <SaveStatus status={save_status} on_retry={retry_pending} />
+        <SaveStatus
+          status={save_status}
+          autosave={autosave}
+          offline_mode={offline_mode}
+          has_unsaved={has_unsaved}
+          on_toggle_autosave={() => set_autosave((v) => !v)}
+          on_toggle_offline={() => set_offline_mode((v) => !v)}
+          on_sync_now={handle_sync_now}
+          on_retry={retry_pending}
+        />
       </footer>
+
     </div>
   );
 }
